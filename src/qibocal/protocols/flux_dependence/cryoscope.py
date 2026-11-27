@@ -386,17 +386,21 @@ def _acquisition(
             for flux_channel in {platform.qubits[qubit].flux for qubit in targets}
         ]
 
-    results = platform.execute(
-        [
-            sum(
-                (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
-                PulseSequence(),
-            )
-            for meas in ["MX", "MY"]
-        ],
-        [[sweeper]],
-        **options,
-    )
+    # The two projections are executed one at a time. Sent together, in one execution,
+    # the Qblox driver returned a constant second projection (cryoscope on q2 of the
+    # CQT_QPU), while the same sequences executed separately give the expected signal.
+    results = {}
+    for meas in ["MX", "MY"]:
+        results |= platform.execute(
+            [
+                sum(
+                    (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
+                    PulseSequence(),
+                )
+            ],
+            [[sweeper]],
+            **options,
+        )
 
     for qubit, qs in qubit_to_xy_sequences.items():
         for measure, readout_id in qs.readout_ids.items():
