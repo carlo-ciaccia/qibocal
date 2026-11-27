@@ -296,6 +296,25 @@ def _check_phase_can_be_unwrapped(
         )
 
 
+# Samples of waveform memory that the flux pulses of one execution may use (the
+# memory of a Qblox sequencer is 16384 samples, shared by I and Q).
+MAX_SWEPT_SAMPLES = 6000
+
+
+def _duration_chunks(
+    durations: npt.NDArray[np.float64], max_samples: int = MAX_SWEPT_SAMPLES
+) -> list[npt.NDArray[np.float64]]:
+    """Split the swept durations in consecutive chunks of limited total length."""
+    chunks, start, total = [], 0, 0.0
+    for i, d in enumerate(durations):
+        if total + d > max_samples and i > start:
+            chunks.append(durations[start:i])
+            start, total = i, 0.0
+        total += d
+    chunks.append(durations[start:])
+    return chunks
+
+
 def _acquisition(
     params: CryoscopeParameters,
     platform: Platform,
@@ -366,12 +385,6 @@ def _acquisition(
         qubit: generate_sequences(platform, qubit, params) for qubit in targets
     }
 
-    sweeper = Sweeper(
-        parameter=Parameter.duration,
-        values=durations + params.padding_duration,
-        pulses=[qs.flux_pulse for qs in qubit_to_xy_sequences.values()],
-    )
-
     options = {
         "nshots": params.nshots,
         "acquisition_type": AcquisitionType.DISCRIMINATION,
@@ -389,18 +402,25 @@ def _acquisition(
     # The two projections are executed one at a time. Sent together, in one execution,
     # the Qblox driver returned a constant second projection (cryoscope on q2 of the
     # CQT_QPU), while the same sequences executed separately give the expected signal.
+    # The durations are also split in chunks, because a waveform is stored for each
+    # duration and the waveform memory of the instruments is limited.
+    chunks = _duration_chunks(durations + params.padding_duration)
     results = {}
     for meas in ["MX", "MY"]:
-        results |= platform.execute(
-            [
-                sum(
-                    (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
-                    PulseSequence(),
-                )
-            ],
-            [[sweeper]],
-            **options,
-        )
+        partial = []
+        for chunk in chunks:
+            sweeper = Sweeper(
+                parameter=Parameter.duration,
+                values=chunk,
+                pulses=[qs.flux_pulse for qs in qubit_to_xy_sequences.values()],
+            )
+            sequence = sum(
+                (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
+                PulseSequence(),
+            )
+            partial.append(platform.execute([sequence], [[sweeper]], **options))
+        for key in partial[0]:
+            results[key] = np.concatenate([p[key] for p in partial], axis=-1)
 
     for qubit, qs in qubit_to_xy_sequences.items():
         for measure, readout_id in qs.readout_ids.items():
