@@ -544,14 +544,27 @@ def _fit(data: CryoscopeData) -> CryoscopeResults:
 
         norm_data = X_exp + 1j * Y_exp
 
-        # demodulation frequency in GHz found by fitting sinusoidal
-        demod_freq = -fitted_parameters[qubit, "MX"][2] / 2 / np.pi
+        # demodulation frequency in GHz found by fitting sinusoidal. The signal is
+        # sampled at `sampling_rate`, so the fit cannot tell f, -f and f + k * sampling_rate
+        # apart, and it may return any of them (on CQT_QPU the MX fit of the filtered
+        # measurement returned an alias). Take the one closest to the detuning that the
+        # flux coefficients predict for the flux pulse, which is what the Nyquist check
+        # guarantees to be the right one.
+        fit_freq = -fitted_parameters[qubit, "MX"][2] / 2 / np.pi
+        detuning_poly = np.poly1d(data.flux_coefficients[qubit])
+        expected_detuning = detuning_poly(data.flux_pulse_amplitude) - detuning_poly(0.0)
+        candidates = np.array(
+            [
+                sign * fit_freq + k * sampling_rate
+                for sign in (1, -1)
+                for k in range(-3, 4)
+            ]
+        )
+        demod_freq = candidates[np.argmin(np.abs(candidates - expected_detuning))]
         # to be used in savgol_filter
         derivative_window_size = max(3, DERIVATIVE_WINDOW_SIZE)
         derivative_window_size += (derivative_window_size + 1) % 2
 
-        # find demodulation frequency
-        assert demod_freq <= 0
         demod_data = np.exp(-2 * np.pi * 1j * durations * demod_freq) * norm_data
 
         # compute phase
