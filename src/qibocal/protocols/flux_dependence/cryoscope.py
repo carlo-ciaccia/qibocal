@@ -10,6 +10,11 @@ import scipy.linalg
 import scipy.optimize
 import scipy.signal
 from plotly.subplots import make_subplots
+
+from qibocal.auto.operation import Data, Parameters, Protocol, QubitId, Results
+from qibocal.config import log
+from qibocal.protocols.ramsey.processing import fitting
+from qibocal.protocols.utils import table_dict, table_html
 from qibolab import (
     AcquisitionType,
     AveragingMode,
@@ -21,14 +26,10 @@ from qibolab import (
     Pulse,
     PulseId,
     PulseSequence,
+    Rectangular,
     Sweeper,
     Waveform,
 )
-
-from qibocal.auto.operation import Data, Parameters, Protocol, QubitId, Results
-from qibocal.config import log
-from qibocal.protocols.ramsey.processing import fitting
-from qibocal.protocols.utils import table_dict, table_html
 
 __all__ = ["CryoscopeData", "CryoscopeResults", "cryoscope"]
 
@@ -119,14 +120,23 @@ class CryoscopeParameters(Parameters):
     their effect is assessed from the reconstructed waveform. New filters are therefore
     not determined and the platform is not updated.
     """
+    duration_min: float = 1
+    """Shortest flux pulse duration in the sweep [ns].
+
+    Useful when hardware enforces a minimum pulse length (4 ns on Qblox). The sweep goes
+    from `duration_min` to `duration_max` in steps of one sample.
+    """
     padding_duration: float = 0
     """Duration in ns of the leading zeros in the flux pulse.
 
-    Padding is fixed during the duration sweep and added before the pulse. The waveform
-    consists of `padding_duration` ns of zeros followed by `duration` ns of rectangular
-    samples, for a total length of `padding_duration + duration`.
+    If zero (default) the flux pulse is a plain rectangular pulse. Otherwise padding is
+    fixed during the duration sweep and added before the pulse: the waveform consists of
+    `padding_duration` ns of zeros followed by `duration` ns of rectangular samples, for
+    a total length of `padding_duration + duration`.
 
-    Useful when hardware enforces a minimum pulse length.
+    A padded pulse is a waveform for each duration, which uses the waveform memory of the
+    instruments. It is an alternative to `duration_min` for hardware that enforces a
+    minimum pulse length.
     """
 
 
@@ -198,16 +208,26 @@ def generate_sequences(
     flux_channel = platform.qubits[qubit].flux
     assert flux_channel is not None
 
-    # model_construct skips validation because PaddedRectangular is not a supported
-    # qibolab envelope. The pulse is not serialized, so this is acceptable here.
     assert platform.sampling_rate is not None
-    flux_pulse = Pulse.model_construct(
-        duration=params.padding_duration,
-        amplitude=params.flux_pulse_amplitude,
-        envelope=PaddedRectangular(
-            padding_samples=to_samples(params.padding_duration, platform.sampling_rate)
-        ),
-    )
+    if params.padding_duration == 0:
+        # the duration is swept, this one is just a placeholder
+        flux_pulse = Pulse(
+            duration=params.duration_max,
+            amplitude=params.flux_pulse_amplitude,
+            envelope=Rectangular(),
+        )
+    else:
+        # model_construct skips validation because PaddedRectangular is not a supported
+        # qibolab envelope. The pulse is not serialized, so this is acceptable here.
+        flux_pulse = Pulse.model_construct(
+            duration=params.padding_duration,
+            amplitude=params.flux_pulse_amplitude,
+            envelope=PaddedRectangular(
+                padding_samples=to_samples(
+                    params.padding_duration, platform.sampling_rate
+                )
+            ),
+        )
 
     # the two pi/2 pulses are separated by a fixed separation time
     separation_time = params.duration_max + params.padding_duration + BUFFER_TIME
@@ -300,11 +320,26 @@ def _check_phase_can_be_unwrapped(
 # memory of a Qblox sequencer is 16384 samples, shared by I and Q).
 MAX_SWEPT_SAMPLES = 6000
 
+# Rectangular pulses of at least this duration [ns] do not need a waveform on Qblox, the
+# level is set as an offset. A sweep that has a shorter duration stores a waveform for
+# each of its durations, so the short durations are kept in a sweep of their own.
+MIN_OFFSET_DURATION = 8
+
 
 def _duration_chunks(
-    durations: npt.NDArray[np.float64], max_samples: int = MAX_SWEPT_SAMPLES
+    durations: npt.NDArray[np.float64],
+    padded: bool,
+    max_samples: int = MAX_SWEPT_SAMPLES,
 ) -> list[npt.NDArray[np.float64]]:
-    """Split the swept durations in consecutive chunks of limited total length."""
+    """Split the swept durations in sweeps that the instruments can run.
+
+    A plain rectangular pulse only needs a waveform when it is short, so the durations
+    are split in the short ones and the rest. A padded pulse is always a waveform, so the
+    chunks have a limited total length.
+    """
+    if not padded:
+        short = durations < MIN_OFFSET_DURATION
+        return [c for c in (durations[short], durations[~short]) if len(c) > 0]
     chunks, start, total = [], 0, 0.0
     for i, d in enumerate(durations):
         if total + d > max_samples and i > start:
@@ -339,7 +374,11 @@ def _acquisition(
     # the step edge, since the filters are defined on consecutive samples counted from
     # the beginning of the pulse
     durations = (
-        np.arange(1, to_samples(params.duration_max, sampling_rate)) / sampling_rate
+        np.arange(
+            to_samples(params.duration_min, sampling_rate),
+            to_samples(params.duration_max, sampling_rate),
+        )
+        / sampling_rate
     )
 
     iir_free_parameters = params.iir * 2
@@ -403,8 +442,11 @@ def _acquisition(
     # the Qblox driver returned a constant second projection (cryoscope on q2 of the
     # CQT_QPU), while the same sequences executed separately give the expected signal.
     # The durations are also split in chunks, because a waveform is stored for each
-    # duration and the waveform memory of the instruments is limited.
-    chunks = _duration_chunks(durations + params.padding_duration)
+    # duration of a sweep that has short or padded pulses, and the waveform memory of
+    # the instruments is limited.
+    chunks = _duration_chunks(
+        durations + params.padding_duration, padded=params.padding_duration > 0
+    )
     results = {}
     for meas in ["MX", "MY"]:
         partial = []
@@ -552,7 +594,9 @@ def _fit(data: CryoscopeData) -> CryoscopeResults:
         # guarantees to be the right one.
         fit_freq = -fitted_parameters[qubit, "MX"][2] / 2 / np.pi
         detuning_poly = np.poly1d(data.flux_coefficients[qubit])
-        expected_detuning = detuning_poly(data.flux_pulse_amplitude) - detuning_poly(0.0)
+        expected_detuning = detuning_poly(data.flux_pulse_amplitude) - detuning_poly(
+            0.0
+        )
         candidates = np.array(
             [
                 sign * fit_freq + k * sampling_rate
