@@ -120,6 +120,11 @@ class CryoscopeParameters(Parameters):
     their effect is assessed from the reconstructed waveform. New filters are therefore
     not determined and the platform is not updated.
     """
+    separate_executes: bool = True
+    """Whether the two projections (X and Y) are executed one at a time.
+
+    Set it to False to send them in a single execution, which is faster.
+    """
     duration_min: float = 1
     """Shortest flux pulse duration in the sweep [ns].
 
@@ -438,17 +443,19 @@ def _acquisition(
             for flux_channel in {platform.qubits[qubit].flux for qubit in targets}
         ]
 
-    # The two projections are executed one at a time. Sent together, in one execution,
-    # the Qblox driver returned a constant second projection (cryoscope on q2 of the
-    # CQT_QPU), while the same sequences executed separately give the expected signal.
-    # The durations are also split in chunks, because a waveform is stored for each
-    # duration of a sweep that has short or padded pulses, and the waveform memory of
-    # the instruments is limited.
+    # The durations are split in chunks, because a waveform is stored for each duration
+    # of a sweep that has short or padded pulses, and the waveform memory of the
+    # instruments is limited.
     chunks = _duration_chunks(
         durations + params.padding_duration, padded=params.padding_duration > 0
     )
+    # The two projections are executed together (one execution with both sequences), or
+    # one at a time. On Qblox, together they used to give a constant second projection
+    # (cryoscope on q2 of the CQT_QPU) because of a driver issue with the alignment of
+    # the sequences of a batch, which is fixed in the driver.
+    groups = [["MX"], ["MY"]] if params.separate_executes else [["MX", "MY"]]
     results = {}
-    for meas in ["MX", "MY"]:
+    for measures in groups:
         partial = []
         for chunk in chunks:
             sweeper = Sweeper(
@@ -456,11 +463,14 @@ def _acquisition(
                 values=chunk,
                 pulses=[qs.flux_pulse for qs in qubit_to_xy_sequences.values()],
             )
-            sequence = sum(
-                (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
-                PulseSequence(),
-            )
-            partial.append(platform.execute([sequence], [[sweeper]], **options))
+            sequences = [
+                sum(
+                    (qs.sequences[meas] for qs in qubit_to_xy_sequences.values()),
+                    PulseSequence(),
+                )
+                for meas in measures
+            ]
+            partial.append(platform.execute(sequences, [[sweeper]], **options))
         for key in partial[0]:
             results[key] = np.concatenate([p[key] for p in partial], axis=-1)
 
